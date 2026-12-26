@@ -26,6 +26,66 @@ static int choose_grid_size(void)
     return size;
 }
 
+/* Lecture d un coup au clavier */
+/* Lecture d un coup au clavier */
+static int read_move(char *orient, int *row, int *col)
+{
+    printf("\nEntrez votre coup (H ligne colonne ou V ligne colonne) : ");
+
+    if (scanf(" %c %d %d", orient, row, col) != 3) {
+        int c;
+        while ((c = getchar()) != 10 && c != EOF) { }
+        printf("Saisie invalide.\n");
+        return 0;
+    }
+
+    if (*orient >= 97 && *orient <= 122) {
+        *orient -= 32;
+    }
+
+    return 1;
+}
+/* Traitement d un coup reçu par TCP */
+static int apply_received_move(GameState *game, int peer_fd, char *buffer)
+{
+    int player_id, row, col;
+    char orient;
+
+    if (sscanf(buffer, "MOVE %d %c %d %d",
+               &player_id, &orient, &row, &col) != 4) {
+        fprintf(stderr, "Message MOVE invalide.\n");
+        return -1;
+    }
+
+    MoveStatus status = game_validate_move(
+        game, player_id, orient, row, col);
+
+    if (status != MOVE_OK) {
+        fprintf(stderr, "Coup refusé : %s\n",
+                game_move_status_str(status));
+        return -1;
+    }
+
+    int closed = game_apply_move(game, player_id, orient, row, col);
+
+    printf("\nCoup reçu du joueur %d : %c %d %d\n",
+           player_id, orient, row, col);
+    printf("Carrés fermés : %d\n", closed);
+
+    game_render(game);
+
+    char response[P2P_BUFFER_SIZE];
+    snprintf(response, sizeof(response), "ACK %u",
+             game_compute_hash(game));
+
+    if (p2p_send_message(peer_fd, response) < 0) {
+        fprintf(stderr, "Erreur lors de l envoi ACK.\n");
+        return -1;
+    }
+
+    return 0;
+}
+
 int main(int argc, char *argv[])
 {
     if (argc != 4) {
@@ -162,12 +222,136 @@ int main(int argc, char *argv[])
     printf("Hash initial : %u\n", game_compute_hash(&game));
     game_render(&game);
 
+    /* Identification du joueur local */
+    int local_id;
 
+    if (ntohl(local_address.s_addr) < ntohl(peer_address.s_addr)) {
+        local_id = 0;
+    } else {
+        local_id = 1;
+    }
+
+    printf("\nVous êtes le joueur %d : %s\n", local_id, local_name);
     printf("=============================\n");
+
+    int game_error = 0;
+
+    /* Boucle principale du jeu */
+    while (!game_is_over(&game)) {
+
+        if (game.current_turn == local_id) {
+
+            /* C'est au joueur local de jouer */
+            char orient;
+            int row, col;
+            MoveStatus status;
+
+            printf("\nÀ votre tour, %s !\n", local_name);
+
+            do {
+                if (!read_move(&orient, &row, &col)) {
+                    continue;
+                }
+
+                status = game_validate_move(
+                    &game, local_id, orient, row, col);
+
+                if (status != MOVE_OK) {
+                    printf("Coup invalide : %s\n",
+                           game_move_status_str(status));
+                }
+
+            } while (status != MOVE_OK);
+
+            /* Préparation et envoi du coup */
+            snprintf(message, sizeof(message),
+                     "MOVE %d %c %d %d",
+                     local_id, orient, row, col);
+
+            if (p2p_send_message(peer_fd, message) < 0) {
+                fprintf(stderr, "Erreur d'envoi du coup.\n");
+                game_error = 1;
+                break;
+            }
+
+            /* Application locale du coup */
+            int closed = game_apply_move(
+                &game, local_id, orient, row, col);
+
+            if (closed < 0) {
+                fprintf(stderr, "Erreur d'application du coup local.\n");
+                game_error = 1;
+                break;
+            }
+
+            printf("\nVous avez joué : %c %d %d\n",
+                   orient, row, col);
+            printf("Carrés fermés : %d\n", closed);
+
+            game_render(&game);
+
+            /* Attente de l'accusé de réception */
+            char ack[P2P_BUFFER_SIZE];
+            unsigned int remote_hash;
+
+            int received_ack = p2p_receive_message(
+                peer_fd, ack, sizeof(ack));
+
+            if (received_ack <= 0 ||
+                sscanf(ack, "ACK %u", &remote_hash) != 1) {
+                fprintf(stderr, "ACK invalide ou absent.\n");
+                game_error = 1;
+                break;
+            }
+
+            /* Vérification de la synchronisation */
+            uint32_t local_hash = game_compute_hash(&game);
+
+            printf("Hash local  : %u\n", local_hash);
+            printf("Hash distant : %u\n", remote_hash);
+
+            if (local_hash != (uint32_t)remote_hash) {
+                fprintf(stderr, "ERREUR : divergence des plateaux !\n");
+                game_error = 1;
+                break;
+            }
+
+            printf("Synchronisation confirmée.\n");
+
+        } else {
+
+            /* C'est au joueur distant de jouer */
+            printf("\nEn attente du coup de l'adversaire (%s)...\n",
+                   remote_name);
+
+            int received_move = p2p_receive_message(
+                peer_fd, message, sizeof(message));
+
+            if (received_move <= 0) {
+                fprintf(stderr, "Connexion perdue ou réception impossible.\n");
+                game_error = 1;
+                break;
+            }
+
+            if (apply_received_move(&game, peer_fd, message) < 0) {
+                fprintf(stderr, "Impossible de traiter le coup reçu.\n");
+                game_error = 1;
+                break;
+            }
+
+            printf("Coup reçu et synchronisé.\n");
+        }
+    }
+
+    /* Fin de partie */
+    if (!game_error && game_is_over(&game)) {
+        printf("\n===== FIN DE LA PARTIE =====\n");
+        game_render_winners(&game);
+    }
 
     /* Fermeture des sockets */
     p2p_close_socket(peer_fd);
     p2p_close_socket(listener_fd);
 
-    return EXIT_SUCCESS;
+    return game_error ? EXIT_FAILURE : EXIT_SUCCESS;
 }
